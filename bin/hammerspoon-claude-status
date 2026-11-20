@@ -2,17 +2,20 @@
 # frozen_string_literal: true
 
 USAGE = <<~USAGE
-  hammerspoon-claude-status - Menu bar indicator for iTerm2 dock badge
+  hammerspoon-claude-status - Menu bar indicator for iTerm2 and Ghostty alerts
 
   Usage:
     hammerspoon-claude-status                  Check if iTerm2 has dock badge
     hammerspoon-claude-status --app Slack      Check a different app's badge
+    hammerspoon-claude-status --app Ghostty    Check Ghostty's alerted tabs
+    hammerspoon-claude-status --app Ghostty --focus  Focus an alerted tab, or Ghostty
     hammerspoon-claude-status --install        Print Hammerspoon setup instructions
     hammerspoon-claude-status --help           Show this help
 
   Output:
     Prints badge count or "none" to stdout
-    Exit code 0 = has badge, 1 = no badge
+    For Ghostty, prints one alerted tab ID per line or "none"
+    Exit code 0 = has alert, 1 = no alert, 2 = query failed
 USAGE
 
 DEFAULT_APP = 'iTerm'
@@ -26,24 +29,45 @@ INSTALL_INSTRUCTIONS = <<~INSTRUCTIONS
 brew install hammerspoon --cask
 ```
 
-### 2. Add to ~/.hammerspoon/init.lua
+### 2. Enable native bells for Ghostty alerts
+
+Ghostty desktop notifications do not mark tab titles. Use terminal bells to make
+Claude and Codex alerts detectable without hooks. To try this for one session:
+
+```bash
+claude --settings '{"preferredNotifChannel":"terminal_bell"}'
+codex -c 'tui.notification_method="bel"'
+```
+
+To keep these settings, merge `"preferredNotifChannel": "terminal_bell"` into
+~/.claude/settings.json and `notification_method = "bel"` into the existing
+`[tui]` section of ~/.codex/config.toml. If there is no `[tui]` section, add it.
+These settings affect each CLI in all terminals. Keep existing hooks and settings.
+Restart the CLI sessions afterward. Ghostty's bell-features must include title
+(enabled by default).
+
+### 3. Add to ~/.hammerspoon/init.lua
 
 ```lua
 -- ============================================
 -- Claude Status Menu Bar Indicator
--- Shows orange asterisk when iTerm2 has dock badge
+-- Shows orange asterisk when iTerm2 or Ghostty needs attention
 -- ============================================
 
 claudeMenu = hs.menubar.new()
 claudeTimer = nil
 claudeTask = nil
+ghosttyTask = nil
+ghosttyFocusTask = nil
 rotationFrame = 0
 animationTimer = nil
 hasUnread = false
 lastBadgeState = false
+ghosttyTabs = {}
 ignoreNextActivation = false
 
 local asterisks = {"✱", "✲", "✳", "✴"}
+local statusPath = os.getenv("HOME") .. "/dev/dotfiles/bin/hammerspoon-claude-status"
 
 -- Settings (persisted across reloads)
 local SETTING_AUTO_FOCUS = "claudeStatusAutoFocus"
@@ -61,6 +85,21 @@ end
 
 local function focusITerm()
   hs.application.launchOrFocus("iTerm")
+end
+
+local function focusGhostty()
+  if ghosttyFocusTask then return end
+  ghosttyFocusTask = hs.task.new(statusPath, function(exitCode, stdOut, stdErr)
+    ghosttyFocusTask = nil
+    if exitCode ~= 0 then
+      print("[Claude Status] Ghostty focus failed: " .. (stdErr or ""))
+      hs.application.launchOrFocus("Ghostty")
+    end
+  end, {"--app", "Ghostty", "--focus"})
+  if not ghosttyFocusTask:start() then
+    ghosttyFocusTask = nil
+    hs.application.launchOrFocus("Ghostty")
+  end
 end
 
 local function setMenuTitle(text, color)
@@ -95,10 +134,24 @@ local function hideIndicator()
   hasUnread = false
 end
 
+local function updateIndicator()
+  local frontApp = hs.application.frontmostApplication()
+  local itermFrontmost = frontApp and frontApp:name() == "iTerm2"
+  if next(ghosttyTabs) or (lastBadgeState and not itermFrontmost) then
+    showIndicator()
+  else
+    hideIndicator()
+  end
+end
+
 local function buildMenu()
-  -- Focus iTerm2 when menu opens, but don't hide indicator
+  -- Focus an alerted Ghostty tab first, otherwise iTerm2
   ignoreNextActivation = true
-  focusITerm()
+  if next(ghosttyTabs) then
+    focusGhostty()
+  else
+    focusITerm()
+  end
   hs.timer.doAfter(0.5, function() ignoreNextActivation = false end)
 
   return {
@@ -114,8 +167,13 @@ local function buildMenu()
 end
 
 local function checkClaudeStatus()
-  local statusPath = "/Users/" .. os.getenv("USER") .. "/dev/dotfiles/bin/hammerspoon-claude-status"
-  claudeTask = hs.task.new("/bin/zsh", function(exitCode, stdOut, stdErr)
+  if claudeTask then return end
+  claudeTask = hs.task.new(statusPath, function(exitCode, stdOut, stdErr)
+    claudeTask = nil
+    if exitCode ~= 0 and exitCode ~= 1 then
+      print("[Claude Status] Badge check failed: " .. (stdErr or ""))
+      return
+    end
     local hasBadge = (exitCode == 0)
     local badge = (stdOut or ""):gsub("%s+", "")
 
@@ -126,20 +184,42 @@ local function checkClaudeStatus()
     end
     lastBadgeState = hasBadge
 
-    -- Update indicator based on current state
-    local frontApp = hs.application.frontmostApplication()
-    if frontApp and frontApp:name() == "iTerm2" then
-      print("[Claude Status] Check: iTerm2 frontmost, hiding")
-      hideIndicator()
-    elseif hasBadge then
+    if hasBadge then
       print("[Claude Status] Check: badge=" .. badge)
-      showIndicator()
     else
       print("[Claude Status] Check: no badge")
-      hideIndicator()
     end
-  end, {"-lc", statusPath})
-  claudeTask:start()
+    updateIndicator()
+  end, {})
+  if not claudeTask:start() then claudeTask = nil end
+end
+
+local function checkGhosttyStatus()
+  if ghosttyTask then return end
+  ghosttyTask = hs.task.new(statusPath, function(exitCode, stdOut, stdErr)
+    ghosttyTask = nil
+    if exitCode ~= 0 and exitCode ~= 1 then
+      print("[Claude Status] Ghostty check failed: " .. (stdErr or ""))
+      return
+    end
+
+    local tabs = {}
+    local hasNewAlert = false
+    if exitCode == 0 then
+      for id in (stdOut or ""):gmatch("[^%s]+") do
+        tabs[id] = true
+        if not ghosttyTabs[id] then hasNewAlert = true end
+      end
+    end
+    ghosttyTabs = tabs
+
+    if hasNewAlert and isAutoFocusEnabled() then
+      print("[Claude Status] New bell detected, auto-focusing Ghostty")
+      focusGhostty()
+    end
+    updateIndicator()
+  end, {"--app", "Ghostty"})
+  if not ghosttyTask:start() then ghosttyTask = nil end
 end
 
 -- Clear indicator when iTerm2 gains focus (unless triggered by menu click)
@@ -149,7 +229,7 @@ appWatcher = hs.application.watcher.new(function(appName, eventType, app)
       ignoreNextActivation = false
       return
     end
-    hideIndicator()
+    updateIndicator()
   end
 end)
 appWatcher:start()
@@ -159,22 +239,30 @@ claudeMenu:setMenu(buildMenu)
 claudeMenu:setTooltip("Claude Status - Click for options")
 
 -- Check every 5 seconds
-claudeTimer = hs.timer.doEvery(5, checkClaudeStatus)
+claudeTimer = hs.timer.doEvery(5, function()
+  checkClaudeStatus()
+  checkGhosttyStatus()
+end)
 checkClaudeStatus()
+checkGhosttyStatus()
 
 print("✓ Claude Status indicator loaded (auto-focus: " .. (isAutoFocusEnabled() and "on" or "off") .. ")")
 ```
 
-### 3. Reload Hammerspoon
+### 4. Reload Hammerspoon
 
 Click Hammerspoon menu bar icon → "Reload Config"
 
-### 4. Verify
+### 5. Verify
 
 - Run Claude Code in iTerm2, make sure iTerm2 shows red badge on dock icon
 - Switch to another app
 - Orange asterisk should appear in menu bar
 - Click asterisk or Cmd+Tab to iTerm2 to clear it
+- Ring a bell in a background Ghostty tab (bell-features must include title)
+- Orange asterisk should appear; clicking it should select the alerted tab
+- Ghostty alerts clear when the tab's bell marker clears, not just on app focus
+- Bells in unselected splits and desktop notifications without a title bell may not be detected
 INSTRUCTIONS
 
 def main
@@ -194,6 +282,19 @@ def main
     app_name = ARGV[idx + 1] || DEFAULT_APP
   end
 
+  if app_name == 'Ghostty'
+    tabs = ghostty_alerts(ARGV.include?('--focus'))
+    if ARGV.include?('--focus')
+      exit 0
+    elsif tabs.empty?
+      puts "none"
+      exit 1
+    else
+      puts tabs
+      exit 0
+    end
+  end
+
   badge = dock_badge(app_name)
   if badge
     puts badge
@@ -204,25 +305,69 @@ def main
   end
 end
 
-def dock_badge(app_name)
-  # Query app's dock badge via accessibility API
-  # AXStatusLabel contains the badge count (or nil if no badge)
+def ghostty_alerts(focus)
   script = <<~JAVASCRIPT
-    const app = Application("System Events");
-    const dock = app.processes.byName("Dock");
-    const items = dock.uiElements[0].uiElements();
-    for (let item of items) {
-      try {
-        if (item.name() === "#{app_name}") {
-          const badge = item.attributes.byName("AXStatusLabel").value();
-          if (badge) { console.log(badge); }
+    function run(argv) {
+      const app = Application("Ghostty");
+      const focus = argv[0] === "true";
+      if (!app.running()) {
+        if (focus) { app.activate(); }
+        return "";
+      }
+
+      const alertedTabs = [];
+      for (let window of app.windows()) {
+        for (let tab of window.tabs()) {
+          if (tab.name().startsWith("🔔")) {
+            alertedTabs.push(tab.id());
+            if (focus) {
+              app.selectTab(tab);
+              app.focus(tab.focusedTerminal());
+              app.activate();
+              return "";
+            }
+          }
         }
-      } catch(e) {}
+      }
+      if (focus) { app.activate(); }
+      return alertedTabs.join("\\n");
     }
   JAVASCRIPT
 
   require 'open3'
-  _stdout, stderr, _status = Open3.capture3('osascript', '-l', 'JavaScript', stdin_data: script)
+  stdout, stderr, status = Open3.capture3('osascript', '-l', 'JavaScript', '-', focus.to_s, stdin_data: script)
+  unless status.success?
+    warn stderr.strip
+    exit 2
+  end
+  stdout.strip.split("\n")
+end
+
+def dock_badge(app_name)
+  # Query app's dock badge via accessibility API
+  # AXStatusLabel contains the badge count (or nil if no badge)
+  script = <<~JAVASCRIPT
+    function run(argv) {
+      const app = Application("System Events");
+      const dock = app.processes.byName("Dock");
+      const items = dock.uiElements[0].uiElements();
+      for (let item of items) {
+        try {
+          if (item.name() === argv[0]) {
+            const badge = item.attributes.byName("AXStatusLabel").value();
+            if (badge) { console.log(badge); }
+          }
+        } catch(e) {}
+      }
+    }
+  JAVASCRIPT
+
+  require 'open3'
+  _stdout, stderr, status = Open3.capture3('osascript', '-l', 'JavaScript', '-', app_name, stdin_data: script)
+  unless status.success?
+    warn stderr.strip
+    exit 2
+  end
   result = stderr.strip
   result.empty? ? nil : result
 end
